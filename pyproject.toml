@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "django-fernet-fields"
+version = "0.1.0"
+description = "A Django text field that stores values encrypted with Fernet, with key rotation through MultiFernet and no lookups on encrypted values."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "Justin Are" }]
+dependencies = ["Django>=4.2,<7", "cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "examples"]
+
+[tool.ruff.lint.per-file-ignores]
+# Django-generated migrations use mutable class attributes by design.
+"examples/*/migrations/*.py" = ["RUF012"]
