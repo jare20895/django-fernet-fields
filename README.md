@@ -1,0 +1,93 @@
+# django-fernet-fields
+
+`EncryptedTextField` is a Django text field whose values are encrypted with Fernet before they reach the database and decrypted when they are loaded. It supports key rotation through `MultiFernet`, and it refuses searches, ordering, grouping, `distinct()` and aggregates on the encrypted values, because a database cannot compare ciphertext and would otherwise return wrong results without an error.
+
+Encryption at the field protects values in database dumps and backups. It does not replace access control in your application, and it does not protect a value once your code has decrypted it into memory or a template.
+
+## Safe Public Boundary
+
+The library reads keys from your Django settings and talks only to your database. It sends nothing and makes no network call. Keys are never printed in error messages, and decryption errors do not include the ciphertext. Keep `FERNET_KEYS` out of source control: load it from the environment or a secret manager.
+
+## Install
+
+The package is not published yet:
+
+```bash
+pip install .
+# or, for development
+pip install -e ".[dev]"
+```
+
+Requires Python 3.11 or later, Django, and cryptography. **Supported and tested:** Django 4.2 LTS, 5.0, 5.1, 5.2, 6.0 and 6.1 with cryptography 42 (lowest declared) through 51. The full test suite was run against Django 4.2.30 + cryptography 42.0.0 (Python 3.11), 5.0.14, 5.1.15, 5.2.9, 6.0.10 (Python 3.12) and 6.1.4 (Python 3.13), the newer ones with cryptography 51.0.0; see validation.md.
+
+## Setup
+
+```python
+# settings.py
+import os
+
+FERNET_KEYS = [os.environ["FERNET_KEY_CURRENT"], *filter(None, os.environ.get("FERNET_KEY_PREVIOUS", "").split(","))]
+```
+
+Generate a key with `Fernet.generate_key()`. The first key encrypts new values; every key in the list can decrypt.
+
+```python
+from django.db import models
+from django_fernet_fields import EncryptedTextField
+
+class Patient(models.Model):
+    name = models.CharField(max_length=100)
+    notes = EncryptedTextField(null=True, blank=True)
+```
+
+## Rotating keys
+
+1. Generate a new key and add it to the front of `FERNET_KEYS`. Deploy. Old values still decrypt, and new writes use the new key.
+2. Re-save each row to move it to the new key. Add `"django_fernet_fields"` to `INSTALLED_APPS` and run the management command, which rewrites only the encrypted columns, in primary-key order. Each batch is read with `select_for_update()` and written back in the same transaction, so on databases with row locks a concurrent write to those rows waits instead of being overwritten:
+
+   ```bash
+   python manage.py reencrypt_fields demo_app.Patient --dry-run      # count rows
+   python manage.py reencrypt_fields demo_app.Patient --batch-size 500
+   ```
+3. Once no row needs the old key, remove it from the list and deploy.
+
+`rotate_key_list(current, new_key)` puts a new key first and returns the list. It rejects a value that is not a Fernet key.
+
+## Limits
+
+- No value lookups on the field (`filter(notes=...)`, `exclude`, `__in`, `__icontains`, ...). Only `__isnull` works. Search on a separate, non-sensitive field, or keep a keyed hash of the value in another column if you must match on it.
+- No ordering, grouping, `distinct()` over `values()`/`values_list()`, or aggregates other than a plain `Count` on the field. `order_by("notes")`, `latest("notes")`, `values("notes").annotate(...)`, `values("notes").distinct()`, `Max("notes")`, `Count("notes", distinct=True)` and functions such as `Lower("notes")` raise `FieldError` when the query runs. Selecting the field, `Count("notes")` (non-null values), `Model.objects.distinct()` on whole rows, and `isnull` conditions inside `Case`/`When` or an aggregate `filter` still work.
+- `union()`, `intersection()` and `difference()` are not checked. Without `all=True` they deduplicate on the ciphertext, so equal plaintext values are not merged.
+- Tokens are not bound to their row or column. Someone with write access to the database but not the key can copy a token from one row to another and it will decrypt there.
+- Without the key, a reader of the database can still see whether a value is `NULL`, its length to within 16 bytes, and when it was encrypted (Fernet stores a plaintext timestamp).
+- Encrypted values are longer than the plaintext. `TextField` storage is used, so there is no length limit in the database.
+- The key list lives in settings. Anyone who can read the settings can decrypt every value.
+- A value decrypted in memory is ordinary text to the rest of your code.
+- The re-save step in rotation is not automatic: run `reencrypt_fields` (above) after putting the new key first. It rewrites every row, not only those still under an old key, and a row that no key can decrypt stops it with a `ValueError` (earlier batches stay committed; re-running is safe).
+
+## Demo project and migration
+
+`examples/` holds a runnable Django project (`demo_project`) with one sensitive model (`demo_app.Patient`) and its migration (`demo_app/migrations/0001_initial.py`, generated by `makemigrations`). A migration stores the field as `django_fernet_fields.fields.EncryptedTextField`; the database column is an ordinary text column.
+
+```bash
+export FERNET_KEYS=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+python examples/manage.py migrate
+python examples/manage.py shell -c "from demo_app.models import Patient; Patient.objects.create(name='a', notes='allergic to penicillin')"
+```
+
+The SQLite file is written to `examples/demo.sqlite3` (git-ignored) unless `DEMO_DB` is set.
+
+## Non-goals
+
+- Key management, a key server, or hardware security modules.
+- Searchable encryption.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+ruff check src tests examples
+```
+
+See [validation.md](validation.md) for the executed evidence, [issues.md](issues.md) for known defects, and [backlog.md](backlog.md) for planned work.
